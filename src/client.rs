@@ -1,8 +1,13 @@
 use air::{Drain, Id, Identity, Request, Response, Sink, Stream};
 use crossfire::{AsyncRx, AsyncTx, AsyncTxTrait, MAsyncTx, mpsc, spsc};
+use tokio::sync::Notify;
+use tokio::time::Instant;
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
 use crate::Socket;
 use crate::protocol::{ClientMessage, ServerMessage};
 
@@ -20,6 +25,7 @@ pub trait Connection: Send + Sized {
 /// A resumable Air client. Dropping a response receiver cancels its subscription.
 pub struct Client {
     tx: MAsyncTx<mpsc::List<Command>>,
+    reconnect: Arc<Notify>,
 }
 
 impl Client {
@@ -43,9 +49,16 @@ impl Client {
 
     pub async fn send(&self, request: Request) -> AsyncRx<spsc::List<Response>> {
         let (tx, rx) = spsc::build(spsc::List::new());
-        let _ = self.tx.send((request, tx)).await;
+        if self.tx.send((request, tx)).await.is_err() {
+            eprintln!("air client worker stopped before accepting a request");
+        }
         rx
     }
+
+    /// Refresh the transport while keeping pending requests and session receipts.
+    pub fn reconnect(&self) {self.reconnect.notify_one();}
+
+    pub fn is_closed(&self) -> bool {self.tx.get_rx_count() == 0}
 
     async fn run<C: Connection + 'static>(identity: Identity, url: String) -> Result<Self, String> {
         let mut resume = Resume { token: Id::random(), known: false, received: 0, seen: 0 };
@@ -53,6 +66,8 @@ impl Client {
             resume.connect::<C>(&identity, &url).await.map_err(|error| error.to_string())?;
         let (tx, mut rx): (MAsyncTx<mpsc::List<Command>>, AsyncRx<mpsc::List<Command>>) =
             mpsc::build(mpsc::List::new());
+        let reconnect = Arc::new(Notify::new());
+        let refresh = reconnect.clone();
         tokio::spawn(async move {
             let mut initial = Some(first);
             let mut closed = false;
@@ -68,6 +83,7 @@ impl Client {
                     tokio::pin!(opening);
                     loop {
                         tokio::select! {
+                            _ = refresh.notified() => break Err(Failure::Reconnect),
                             result = &mut opening => break result,
                             command = rx.recv(), if !closed => match command {
                                 Ok(command) => queued.push_back(command),
@@ -77,7 +93,7 @@ impl Client {
                         if closed && requests.is_empty() && queued.is_empty() { return; }
                     }
                 };
-                let result: Result<(), Failure> = async {
+                let running = async {
                     let rx = &mut rx;
                     let mut session = opened?;
                     if resume.received > next {
@@ -87,8 +103,14 @@ impl Client {
                     // decides which requests may be transmitted again.
                     let mut sending = resume.received;
                     let mut cancel_sent = BTreeSet::new();
+                    let mut request_deadline = None;
+                    let mut cancel_deadline = None;
+                    let mut response_deadline = requests.range(..resume.received)
+                        .any(|(_, pending)| pending.awaiting_response())
+                        .then(|| Instant::now() + Duration::from_secs(15));
                     let mut cleanup = tokio::time::interval(Duration::from_secs(1));
                     cleanup.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    let mut last_cleanup = SystemTime::now();
                     loop {
                         while let Some(command) = queued.pop_front() {
                             let pending = Pending::new(command);
@@ -112,6 +134,7 @@ impl Client {
                                 .write(&ClientMessage::Cancel { indexes: cancelled.clone() })
                                 .await?;
                             cancel_sent.extend(cancelled);
+                            cancel_deadline = Some(Instant::now() + Duration::from_secs(15));
                         }
                         tokio::select! {
                             command = rx.recv(), if !closed => match command {
@@ -129,6 +152,11 @@ impl Client {
                                             ));
                                         }
                                         resume.received = received;
+                                        if resume.received == sending {request_deadline = None;}
+                                        if response_deadline.is_none() && requests.range(..received)
+                                            .any(|(_, pending)| pending.awaiting_response()) {
+                                            response_deadline = Some(Instant::now() + Duration::from_secs(15));
+                                        }
                                     }
                                     ServerMessage::Response {
                                         sequence, index, hash, response,
@@ -142,7 +170,7 @@ impl Client {
                                         }
                                         if sequence == resume.seen {
                                             if let Some(pending) =
-                                                requests.get(&index)
+                                                requests.get_mut(&index)
                                             {
                                                 if pending.hash != hash {
                                                     return Err(Failure::Rejected(
@@ -154,11 +182,15 @@ impl Client {
                                                     response,
                                                     Response::Read(_, None),
                                                 );
+                                                pending.subscribed = keep;
                                                 let _ = pending.responder
                                                     .send(response).await;
                                                 if !keep { requests.remove(&index); }
                                             }
                                             resume.seen = resume.seen.checked_add(1).unwrap();
+                                            response_deadline = requests.range(..resume.received)
+                                                .any(|(_, pending)| pending.awaiting_response())
+                                                .then(|| Instant::now() + Duration::from_secs(15));
                                         }
                                         // Save seen before writing, so a lost
                                         // ACK cannot duplicate local delivery.
@@ -176,9 +208,14 @@ impl Client {
                                             }
                                             requests.remove(&index);
                                         }
+                                        if cancel_sent.is_empty() {cancel_deadline = None;}
+                                        if !requests.range(..resume.received)
+                                            .any(|(_, pending)| pending.awaiting_response()) {
+                                            response_deadline = None;
+                                        }
                                     }
                                     ServerMessage::Rejected { reason } => {
-                                        return Err(Failure::Rejected(reason));
+                                        return Err(Failure::rejected(reason));
                                     }
                                     _ => {
                                         return Err(Failure::Rejected(
@@ -187,7 +224,25 @@ impl Client {
                                     }
                                 }
                             }
-                            _ = cleanup.tick() => {}
+                            _ = cleanup.tick() => {
+                                let now = Instant::now();
+                                let wall = SystemTime::now();
+                                let suspended = wall.duration_since(last_cleanup)
+                                    .is_ok_and(|elapsed| elapsed > Duration::from_secs(15));
+                                last_cleanup = wall;
+                                // Device sleep may pause monotonic clocks as well as tasks.
+                                // A long wall-clock gap refreshes the same logical session.
+                                if suspended {return Err(Failure::Reconnect);}
+                                if request_deadline.is_some_and(|deadline| now >= deadline) {
+                                    return Err(Failure::Transport("AIR request receipt timed out".into()));
+                                }
+                                if cancel_deadline.is_some_and(|deadline| now >= deadline) {
+                                    return Err(Failure::Transport("AIR cancellation receipt timed out".into()));
+                                }
+                                if response_deadline.is_some_and(|deadline| now >= deadline) {
+                                    return Err(Failure::Transport("AIR initial response timed out".into()));
+                                }
+                            }
                             _ = std::future::ready(()),
                                 if sending < next && sending == resume.received =>
                             {
@@ -196,16 +251,30 @@ impl Client {
                                     index: sending, request: pending.request.clone(),
                                 }).await?;
                                 sending += 1;
+                                request_deadline = Some(Instant::now() + Duration::from_secs(15));
                             }
                         }
                     }
-                }
-                .await;
+                };
+                let result: Result<(), Failure> = tokio::select! {
+                    _ = refresh.notified() => Err(Failure::Reconnect),
+                    result = running => result,
+                };
                 match result {
                     Ok(()) => return,
-                    Err(Failure::Rejected(error)) => {
-                        eprintln!("air session rejected: {error}");
-                        return;
+                    Err(Failure::Reconnect) => continue,
+                    Err(Failure::SessionLost(error)) => {
+                        eprintln!("air session lost: {error}; rebuilding pending requests");
+                        // AIR records are immutable: retry the exact signed Create, never
+                        // regenerate a higher-level message. Existing records return Read
+                        // and AIR reconciles the original payload as the same Create.
+                        requests = requests.into_values().filter(Pending::live)
+                            .enumerate().map(|(index, mut pending)| {
+                                pending.subscribed = false;
+                                (index as u64, pending)
+                            }).collect();
+                        next = requests.len() as u64;
+                        resume = Resume {token: Id::random(), known: false, received: 0, seen: 0};
                     }
                     Err(error) => eprintln!("air reconnect: {error}"),
                 }
@@ -213,6 +282,7 @@ impl Client {
                 tokio::pin!(retry);
                 loop {
                     tokio::select! {
+                        _ = refresh.notified() => break,
                         _ = &mut retry => break,
                         command = rx.recv(), if !closed => match command {
                             Ok(command) => queued.push_back(command),
@@ -222,14 +292,21 @@ impl Client {
                 }
             }
         });
-        Ok(Self { tx })
+        Ok(Client {tx, reconnect})
     }
 }
 
 type Responder = AsyncTx<spsc::List<Response>>;
 type Command = (Request, Responder);
 
-enum Failure { Transport(String), Rejected(String), }
+enum Failure {Transport(String), Rejected(String), SessionLost(String), Reconnect}
+
+impl Failure {
+    fn rejected(reason: String) -> Failure {
+        if reason == "server has no retained session state" {Failure::SessionLost(reason)}
+        else {Failure::Rejected(reason)}
+    }
+}
 
 impl From<String> for Failure {
     fn from(error: String) -> Self { Self::Transport(error) }
@@ -237,7 +314,12 @@ impl From<String> for Failure {
 
 impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self { Self::Transport(error) | Self::Rejected(error) => f.write_str(error), }
+        match self {
+            Failure::Transport(error) | Failure::Rejected(error) | Failure::SessionLost(error) => {
+                f.write_str(error)
+            }
+            Failure::Reconnect => f.write_str("connection refresh requested"),
+        }
     }
 }
 
@@ -282,7 +364,7 @@ impl Resume {
             match ServerMessage::decode(&bytes, identity, context)? {
                 ServerMessage::Ready { received } => {
                     if received < self.received {
-                        return Err(Failure::Rejected(
+                        return Err(Failure::SessionLost(
                             "server lost committed session state".into(),
                         ));
                     }
@@ -290,7 +372,13 @@ impl Resume {
                     self.known = true;
                     Ok(Session { connection, encrypt, decrypt, context })
                 }
-                ServerMessage::Rejected { reason } => Err(Failure::Rejected(reason)),
+                // Resume checks the saved response watermark before returning Ready.
+                // A rolled-back session can reject that ACK before its request
+                // watermark regression is visible; reconcile in a fresh session.
+                ServerMessage::Rejected { reason } if reason == "invalid response acknowledgement" => {
+                    Err(Failure::SessionLost(reason))
+                }
+                ServerMessage::Rejected { reason } => Err(Failure::rejected(reason)),
                 _ => Err(Failure::Rejected("expected session ready".into())),
             }
         })
@@ -324,12 +412,14 @@ struct Pending {
     request: Request,
     hash: Id,
     responder: Responder,
+    subscribed: bool,
 }
 
 impl Pending {
     fn new((request, responder): Command) -> Self {
-        Self { hash: Id::hash(&request), request, responder }
+        Self { hash: Id::hash(&request), request, responder, subscribed: false }
     }
 
     fn live(&self) -> bool { self.responder.get_rx_count() > 0 }
+    fn awaiting_response(&self) -> bool {!self.subscribed && self.live()}
 }

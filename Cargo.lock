@@ -5,6 +5,8 @@ version = 4
 [[package]]
 name = "air"
 version = "4.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a650a61f86d58d7d875fdcf59046332214cb88ee8ede673c3f71f87a1e45e45e"
 dependencies = [
  "chacha20-poly1305",
  "chrono",
@@ -1541,3 +1543,31 @@ name = "zeroize"
 version = "1.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ced3678a2879b30306d323f4542626697a464a97c0a07c9aebf7ebca65cd4dde"
+
+[[patch.unused]]
+name = "maverick_os"
+version = "5.0.2"
+
+[[patch.unused]]
+name = "prism2"
+version = "3.1.0"
+
+[[patch.unused]]
+name = "ramp2"
+version = "3.0.4"
+
+[[patch.unused]]
+name = "wgpu_prism"
+version = "8.0.1"
+
+[[patch.unused]]
+name = "chk"
+version = "2.0.0"
+
+[[patch.unused]]
+name = "pelican_ui"
+version = "3.0.0"
+
+[[patch.unused]]
+name = "ptsd2"
+version = "0.2.0"

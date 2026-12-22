@@ -20,6 +20,13 @@ session recovery. Construction opens the initial connection, completes the
 session handshake, and starts the background loop. Initial errors are
 returned to the caller. Share the client through `Arc<Client>` if needed.
 
+Call `client.reconnect()` when an application returns to the foreground or a
+network path changes. This interrupts stale transport work and resumes the same
+logical session, keeping response receivers, pending requests, and delivery
+counters. Repeated refresh requests coalesce. `client.is_closed()` identifies
+an unexpectedly stopped worker so its owner can retire that handle; normal
+disconnects and recoverable session failures are handled inside the client.
+
 The client takes only the first bare host under the requested method in
 the Identity, using port 5702 for WS or 443 for WSS. Hosts contain no scheme,
 path, query, or port override. Missing or unsupported methods fail.
@@ -88,13 +95,30 @@ confirmation. Other requests can queue in the client. This adds a receipt
 round trip between request transmissions. Request and response traffic can
 still proceed in both directions concurrently.
 
+A request receipt, initial response, or cancellation confirmation that makes
+no progress for 15 seconds reconnects the transport even if WebSocket heartbeats
+still arrive. Idle subscribed reads do not have an inactivity timeout. The
+existing cleanup timer also refreshes the connection after a scheduling gap
+longer than 15 seconds, so returning from mobile suspension recovers even on
+platforms that do not deliver a window-focus change.
+
 Session recovery survives transport loss and server process restart with
 the same SQLite database and server identity. Client tokens, pending
 requests, and delivery counters currently live in memory: restarting the
-client process creates a new session. There is no automatic reset of a
-known session when its server state is missing or has regressed. A rejected
-session stops its worker and closes its response channels; subsequent
-`send` calls return closed receivers rather than panicking.
+client process creates a new session. If the server reports missing session
+state or regressed durable request/response counters, the worker starts a fresh logical
+session and requeues its still-live requests.
+It preserves the exact signed Create bytes and record keys, so an already
+committed write returns its existing record instead of creating a duplicate.
+AIR reconciles that readback with the original pending Create. Completed
+requests are not replayed; unresolved reads resubscribe and can receive a new
+Read(None) acknowledgement. Other rejections retry the existing session after
+one second; resource limits and transient storage failures do not repeatedly
+allocate new sessions or abandon their durable subscriptions. Invalid protocol
+messages are never delivered to the application. Neither recovery path replaces
+the application's identity or closes its response receivers. An unexpectedly
+closed command channel is logged by `send`; the receiver then closes so its
+owner can recover the exact request.
 
 Acknowledged responses and completed request entries are removed. Session
 counters and pending subscriptions remain durable; there is no automatic
